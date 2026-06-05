@@ -81,8 +81,13 @@ public class MchPayInterfaceConfigController extends CommonCtrl {
     @PreAuthorize("hasAuthority('ENT_MCH_PAY_CONFIG_LIST')")
     @GetMapping
     public ApiRes<List<PayInterfaceDefine>> list() {
+        String appId = getValStringRequired("appId");
+        // Verify the appId belongs to the current merchant before listing its pay-interface params.
+        if (mchAppService.count(MchApp.gw().eq(MchApp::getMchNo, getCurrentMchNo()).eq(MchApp::getAppId, appId)) <= 0) {
+            throw new BizException("商户应用不存在");
+        }
         MchInfo mchInfo = mchInfoService.getById(getCurrentUser().getSysUser().getBelongInfoId());
-        List<PayInterfaceDefine> list = payInterfaceConfigService.selectAllPayIfConfigListByAppId(getValStringRequired("appId"));
+        List<PayInterfaceDefine> list = payInterfaceConfigService.selectAllPayIfConfigListByAppId(appId);
 
         for (PayInterfaceDefine define : list) {
             define.addExt("mchParams", mchInfo.getType() == CS.MCH_TYPE_NORMAL ? define.getNormalMchParams() : define.getIsvsubMchParams());
@@ -106,6 +111,11 @@ public class MchPayInterfaceConfigController extends CommonCtrl {
     @PreAuthorize("hasAuthority('ENT_MCH_PAY_CONFIG_VIEW')")
     @GetMapping("/{appId}/{ifCode}")
     public ApiRes<PayInterfaceConfig> getByMchNo(@PathVariable(value = "appId") String appId, @PathVariable(value = "ifCode") String ifCode) {
+        // Verify the appId belongs to the current merchant before resolving its (credential-bearing) config.
+        // Without this the config is resolved by appId alone, leaking another merchant's channel credentials.
+        if (mchAppService.count(MchApp.gw().eq(MchApp::getMchNo, getCurrentMchNo()).eq(MchApp::getAppId, appId)) <= 0) {
+            throw new BizException("商户应用不存在");
+        }
         PayInterfaceConfig payInterfaceConfig = payInterfaceConfigService.getByInfoIdAndIfCode(CS.INFO_TYPE_MCH_APP, appId, ifCode);
         if (payInterfaceConfig != null) {
             // 费率转换为百分比数值

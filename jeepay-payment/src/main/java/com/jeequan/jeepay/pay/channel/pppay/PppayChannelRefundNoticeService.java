@@ -56,12 +56,18 @@ public class PppayChannelRefundNoticeService extends AbstractChannelRefundNotice
             // 【安全】退款单号以本地落库的为准。resource.id 来自 webhook 报文，外部可控；
             // 原实现直接拿它去 Paypal 查一笔退款，查到 COMPLETED 就把本地退款单判成功，
             // 既不校验这笔退款是否属于本退款单，也不校验金额。
-            String localRefundNo = refundOrder.getChannelOrderNo();
-            String orderId = StringUtils.isNotBlank(localRefundNo)
-                    ? localRefundNo : object.getByPath("resource.id", String.class);
-
             // 通过 ConfigContextQueryService 获取 PaypalWrapper，兼容缓存和非缓存模式
             PaypalWrapper wrapper = configContextQueryService.getPaypalWrapper(mchAppConfigContext);
+            String localRefundNo = refundOrder.getChannelOrderNo();
+            if (StringUtils.isBlank(localRefundNo)) {
+                ChannelRetMsg failed = ChannelRetMsg.confirmFail(PaypalWrapper.PPPAY_ORDER_MISMATCH,
+                        "本地退款单尚无 Paypal 退款单号，不能通过回调报文补入");
+                failed.setResponseEntity(wrapper.textResp("ERROR"));
+                return failed;
+            }
+            // resource.id is caller-controlled.  Never use it as a fallback when the
+            // local provider refund id has not been committed yet.
+            String orderId = localRefundNo;
             PayPalHttpClient client = wrapper.getClient();
 
             // 查询退款详情以及状态
@@ -110,6 +116,11 @@ public class PppayChannelRefundNoticeService extends AbstractChannelRefundNotice
     public String validateRefundBinding(Refund refund, RefundOrder refundOrder) {
         if (refund == null || refund.amount() == null || refund.amount().value() == null) {
             return "Paypal 退款缺少金额";
+        }
+        if (StringUtils.isBlank(refundOrder.getRefundOrderId())
+                || StringUtils.isBlank(refund.invoiceId())
+                || !refundOrder.getRefundOrderId().equals(refund.invoiceId())) {
+            return "Paypal 退款归属的本地退款单号与当前退款单不一致";
         }
         String expected = AmountUtil.convertCent2Dollar(refundOrder.getRefundAmount().toString());
         if (new BigDecimal(refund.amount().value()).compareTo(new BigDecimal(expected)) != 0) {

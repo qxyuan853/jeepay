@@ -19,7 +19,10 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 
+import com.jeequan.jeepay.core.utils.AmountUtil;
+
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.util.Arrays;
 import java.util.List;
 
@@ -35,6 +38,10 @@ import java.util.List;
 @AllArgsConstructor
 @NoArgsConstructor
 public class PaypalWrapper {
+
+    /** 回调里的 Paypal 订单与本地支付单不匹配（归属或金额对不上） */
+    public static final String PPPAY_ORDER_MISMATCH = "PPPAY_ORDER_MISMATCH";
+
     private PayPalEnvironment environment;
     private PayPalHttpClient client;
 
@@ -88,7 +95,14 @@ public class PaypalWrapper {
      */
     public ChannelRetMsg processOrder(String token, PayOrder payOrder, boolean isCapture) throws IOException {
         // Paypal 创建订单存在一个 Token，当订单捕获之后会有一个 捕获的ID ，退款需要用到
-        String ppOrderId = this.processOrder(payOrder.getChannelOrderNo(), token).get(0);
+        //
+        // 【安全】渠道订单号必须以本地落库的为准。token 来自 webhook 报文，是外部可控的；
+        // 原实现用它覆盖 payOrder 上已记录的 Paypal 订单号，等于允许调用方指定“拿哪一笔
+        // Paypal 订单来结算这一笔支付单”。只有本地还没有记录渠道单号时，才退回使用 token。
+        String ppOrderId = this.processOrder(payOrder.getChannelOrderNo()).get(0);
+        if (ppOrderId == null) {
+            ppOrderId = this.processOrder(payOrder.getChannelOrderNo(), token).get(0);
+        }
         String ppCatptId = this.processOrder(payOrder.getChannelOrderNo()).get(1);
 
         ChannelRetMsg channelRetMsg = ChannelRetMsg.waiting();
@@ -104,33 +118,42 @@ public class PaypalWrapper {
 
             channelRetMsg.setChannelOrderId(ppOrderId + "," + "null");
 
-            // 如果 捕获 ID 不存在
+            // 【安全】先查询订单详情并校验归属与金额，再决定是否捕获。
+            // 捕获本身就是一次资金动作，不能在确认这笔 Paypal 订单确实属于本支付单之前执行。
+            OrdersGetRequest request = new OrdersGetRequest(ppOrderId);
+            HttpResponse<Order> response = this.getClient().execute(request);
+            if (response.statusCode() != 200) {
+                channelRetMsg.setChannelOrderId(ppOrderId);
+                channelRetMsg.setChannelErrCode("200");
+                channelRetMsg.setChannelErrMsg("请求订单详情失败");
+                return channelRetMsg;
+            }
+            order = response.result();
+
+            String mismatch = validateOrderBinding(order, payOrder);
+            if (mismatch != null) {
+                log.error("[pppay] 回调订单与支付单不匹配，payOrderId={}, ppOrderId={}, 原因={}",
+                        payOrder.getPayOrderId(), ppOrderId, mismatch);
+                channelRetMsg.setChannelState(ChannelRetMsg.ChannelState.CONFIRM_FAIL);
+                channelRetMsg.setChannelOrderId(ppOrderId);
+                channelRetMsg.setChannelErrCode(PPPAY_ORDER_MISMATCH);
+                channelRetMsg.setChannelErrMsg(mismatch);
+                return channelRetMsg;
+            }
+
+            // 校验通过后，若尚未捕获则执行捕获
             if (ppCatptId == null && isCapture) {
                 OrderRequest orderRequest = new OrderRequest();
                 OrdersCaptureRequest ordersCaptureRequest = new OrdersCaptureRequest(ppOrderId);
                 ordersCaptureRequest.requestBody(orderRequest);
 
-                // 捕获订单
-                HttpResponse<Order> response = this.getClient().execute(ordersCaptureRequest);
-
-                if (response.statusCode() != 201) {
+                HttpResponse<Order> captureResponse = this.getClient().execute(ordersCaptureRequest);
+                if (captureResponse.statusCode() != 201) {
                     channelRetMsg.setChannelErrCode("201");
                     channelRetMsg.setChannelErrMsg("捕获订单请求失败");
                     return channelRetMsg;
                 }
-                order = response.result();
-            } else {
-                OrdersGetRequest request = new OrdersGetRequest(ppOrderId);
-                HttpResponse<Order> response = this.getClient().execute(request);
-
-                if (response.statusCode() != 200) {
-                    channelRetMsg.setChannelOrderId(ppOrderId);
-                    channelRetMsg.setChannelErrCode("200");
-                    channelRetMsg.setChannelErrMsg("请求订单详情失败");
-                    return channelRetMsg;
-                }
-
-                order = response.result();
+                order = captureResponse.result();
             }
 
             String status = order.status();
@@ -158,6 +181,45 @@ public class PaypalWrapper {
             result = dispatchCode(status, result); // 处理状态码
             return result;
         }
+    }
+
+    /**
+     * 校验 Paypal 订单确实属于这一笔支付单，且金额一致。
+     *
+     * 回调入口是匿名的，Paypal 订单号又是调用方传进来的，所以在把支付单改成成功之前，
+     * 必须用 Paypal 侧返回的数据反查：invoice_id / custom_id 是否就是本支付单号，
+     * 金额与币种是否与本支付单一致。任一项不符都不能判成功。
+     *
+     * @param order    Paypal 返回的订单
+     * @param payOrder 本地支付单
+     * @return 校验通过返回 null，否则返回不匹配的原因
+     */
+    public String validateOrderBinding(Order order, PayOrder payOrder) {
+        if (order == null || order.purchaseUnits() == null || order.purchaseUnits().isEmpty()) {
+            return "Paypal 订单缺少 purchase_units";
+        }
+        PurchaseUnit unit = order.purchaseUnits().get(0);
+
+        String boundOrderId = unit.invoiceId() != null ? unit.invoiceId() : unit.customId();
+        if (boundOrderId == null || !boundOrderId.equals(payOrder.getPayOrderId())) {
+            return "Paypal 订单归属的支付单号为 [" + boundOrderId + "]，与本支付单 ["
+                    + payOrder.getPayOrderId() + "] 不一致";
+        }
+
+        AmountWithBreakdown amount = unit.amountWithBreakdown();
+        if (amount == null || amount.value() == null) {
+            return "Paypal 订单缺少金额";
+        }
+        String expected = AmountUtil.convertCent2Dollar(payOrder.getAmount().toString());
+        if (new BigDecimal(amount.value()).compareTo(new BigDecimal(expected)) != 0) {
+            return "Paypal 订单金额 [" + amount.value() + "] 与本支付单金额 [" + expected + "] 不一致";
+        }
+        if (payOrder.getCurrency() != null && amount.currencyCode() != null
+                && !amount.currencyCode().equalsIgnoreCase(payOrder.getCurrency())) {
+            return "Paypal 订单币种 [" + amount.currencyCode() + "] 与本支付单币种 ["
+                    + payOrder.getCurrency() + "] 不一致";
+        }
+        return null;
     }
 
     /**

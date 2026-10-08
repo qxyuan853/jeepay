@@ -7,7 +7,11 @@ import com.jeequan.jeepay.core.entity.RefundOrder;
 import com.jeequan.jeepay.core.exception.ResponseException;
 import com.jeequan.jeepay.pay.channel.AbstractChannelRefundNoticeService;
 import com.jeequan.jeepay.pay.model.MchAppConfigContext;
+import com.jeequan.jeepay.core.utils.AmountUtil;
+import org.apache.commons.lang3.StringUtils;
 import com.jeequan.jeepay.pay.model.PaypalWrapper;
+
+import java.math.BigDecimal;
 import com.jeequan.jeepay.pay.rqrs.msg.ChannelRetMsg;
 import com.paypal.core.PayPalHttpClient;
 import com.paypal.http.HttpResponse;
@@ -49,7 +53,12 @@ public class PppayChannelRefundNoticeService extends AbstractChannelRefundNotice
                                   MchAppConfigContext mchAppConfigContext, NoticeTypeEnum noticeTypeEnum) {
         try {
             JSONObject object = (JSONObject) params;
-            String orderId = object.getByPath("resource.id", String.class);
+            // 【安全】退款单号以本地落库的为准。resource.id 来自 webhook 报文，外部可控；
+            // 原实现直接拿它去 Paypal 查一笔退款，查到 COMPLETED 就把本地退款单判成功，
+            // 既不校验这笔退款是否属于本退款单，也不校验金额。
+            String localRefundNo = refundOrder.getChannelOrderNo();
+            String orderId = StringUtils.isNotBlank(localRefundNo)
+                    ? localRefundNo : object.getByPath("resource.id", String.class);
 
             // 通过 ConfigContextQueryService 获取 PaypalWrapper，兼容缓存和非缓存模式
             PaypalWrapper wrapper = configContextQueryService.getPaypalWrapper(mchAppConfigContext);
@@ -63,6 +72,16 @@ public class PppayChannelRefundNoticeService extends AbstractChannelRefundNotice
             channelRetMsg.setResponseEntity(wrapper.textResp("ERROR"));
 
             if (response.statusCode() == 200) {
+                // 【安全】校验 Paypal 退款金额与本地退款单金额一致，否则不认
+                String mismatch = validateRefundBinding(response.result(), refundOrder);
+                if (mismatch != null) {
+                    log.error("[pppay] 退款回调与退款单不匹配，refundOrderId={}, ppRefundId={}, 原因={}",
+                            refundOrder.getRefundOrderId(), orderId, mismatch);
+                    channelRetMsg.setChannelState(ChannelRetMsg.ChannelState.CONFIRM_FAIL);
+                    channelRetMsg.setChannelErrCode(PaypalWrapper.PPPAY_ORDER_MISMATCH);
+                    channelRetMsg.setChannelErrMsg(mismatch);
+                    return channelRetMsg;
+                }
                 String responseJson = new Json().serialize(response.result());
                 channelRetMsg = wrapper.dispatchCode(response.result().status(), channelRetMsg);
                 channelRetMsg.setChannelAttach(responseJson);
@@ -79,5 +98,24 @@ public class PppayChannelRefundNoticeService extends AbstractChannelRefundNotice
             log.error("error", e);
             throw ResponseException.buildText("ERROR");
         }
+    }
+
+    /**
+     * 校验 Paypal 退款确实对应这一笔本地退款单。
+     *
+     * @param refund      Paypal 返回的退款
+     * @param refundOrder 本地退款单
+     * @return 校验通过返回 null，否则返回不匹配的原因
+     */
+    public String validateRefundBinding(Refund refund, RefundOrder refundOrder) {
+        if (refund == null || refund.amount() == null || refund.amount().value() == null) {
+            return "Paypal 退款缺少金额";
+        }
+        String expected = AmountUtil.convertCent2Dollar(refundOrder.getRefundAmount().toString());
+        if (new BigDecimal(refund.amount().value()).compareTo(new BigDecimal(expected)) != 0) {
+            return "Paypal 退款金额 [" + refund.amount().value() + "] 与本退款单金额 ["
+                    + expected + "] 不一致";
+        }
+        return null;
     }
 }
